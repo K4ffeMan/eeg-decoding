@@ -1,5 +1,38 @@
 import torch
 import torch.nn as nn
+from functions import load
+from torch.utils.data import DataLoader
+
+
+filepath = "data/All_spikes.pt"
+
+train_data = load.spikes(filepath, "train", 1)
+val_data   = load.spikes(filepath, "val",   1)
+test_data  = load.spikes(filepath, "test",  1)
+ 
+train_loader = DataLoader(train_data, batch_size=32, shuffle=True)
+val_loader   = DataLoader(val_data, batch_size=64)
+test_loader  = DataLoader(test_data, batch_size=64)
+
+def test_dataloader():
+    print(f"Train data: {len(train_loader.dataset)} samples")
+    print(f"Validation data: {len(val_loader.dataset)} samples")
+    print(f"Test data: {len(test_loader.dataset)} samples")
+
+    for name, loader in (
+        ("train", train_loader),
+        ("validation", val_loader),
+        ("test", test_loader),
+    ):
+        x, y = next(iter(loader))
+        assert x.ndim == 3 and x.shape[-1] == 256, (
+            f"Expected {name} inputs shaped [batch, time, 256], got {tuple(x.shape)}"
+        )
+        assert y.ndim == 1 and y.shape[0] == x.shape[0], (
+            f"Expected {name} labels shaped [batch], got {tuple(y.shape)}"
+        )
+
+test_dataloader()
 
 
 class RSynaptic(nn.Module):
@@ -24,7 +57,7 @@ class RSynaptic(nn.Module):
         self.surrogate_slope = surrogate_slope
 
         self.recurrent = nn.Linear(in_features, in_features, bias=False)
-
+    # Upadtes the neurons state for one timestep
     def forward(self, input_current, prev_spike, synaptic_current, membrane):
         synaptic_current = (
             self.alpha * synaptic_current
@@ -64,7 +97,7 @@ class Net(nn.Module):
 
         # Membrane-only output state for stable, continuous 4-class logits.
         self.output_decay = beta
-
+    # Handles the entire input sequence 
     def forward(self, x):
         """Classify spike trains shaped [batch, time, 256]."""
         if x.ndim != 3:
@@ -99,3 +132,4 @@ class Net(nn.Module):
             raise ValueError("the input time dimension must contain at least one timestep")
 
         return torch.stack(output_membranes, dim=0).mean(dim=0)
+

@@ -96,3 +96,7 @@ The generated spike tensors have shape `[trials, 1153, 256]`, followed by subjec
 | `output_membrane` | Accumulated membrane state at the output layer. |
 | `output_membranes` | Output membrane trace collected across every timestep. |
 | `output_decay` | Uses `beta` to decay the output membrane between timesteps. |
+
+`Net` uses a recurrent strength of `0.01` by default, and its training loop
+clips gradients to a maximum norm of `1.0`. This keeps backpropagation through
+the full-length spike sequences from producing non-finite gradients.

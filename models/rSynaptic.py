@@ -1,5 +1,39 @@
 import torch
 import torch.nn as nn
+from functions import load
+from torch.utils.data import DataLoader
+import matplotlib.pyplot as plt
+
+
+filepath = "data/All_spikes.pt"
+
+train_data = load.spikes(filepath, "train", 1)
+val_data   = load.spikes(filepath, "val",   1)
+test_data  = load.spikes(filepath, "test",  1)
+ 
+train_loader = DataLoader(train_data, batch_size=32, shuffle=True)
+val_loader   = DataLoader(val_data, batch_size=64)
+test_loader  = DataLoader(test_data, batch_size=64)
+
+def test_dataloader():
+    print(f"Train data: {len(train_loader.dataset)} samples")
+    print(f"Validation data: {len(val_loader.dataset)} samples")
+    print(f"Test data: {len(test_loader.dataset)} samples")
+
+    for name, loader in (
+        ("train", train_loader),
+        ("validation", val_loader),
+        ("test", test_loader),
+    ):
+        x, y = next(iter(loader))
+        assert x.ndim == 3 and x.shape[-1] == 256, (
+            f"Expected {name} inputs shaped [batch, time, 256], got {tuple(x.shape)}"
+        )
+        assert y.ndim == 1 and y.shape[0] == x.shape[0], (
+            f"Expected {name} labels shaped [batch], got {tuple(y.shape)}"
+        )
+
+#test_dataloader()
 
 
 class RSynaptic(nn.Module):
@@ -24,7 +58,7 @@ class RSynaptic(nn.Module):
         self.surrogate_slope = surrogate_slope
 
         self.recurrent = nn.Linear(in_features, in_features, bias=False)
-
+    # Upadtes the neurons state for one timestep
     def forward(self, input_current, prev_spike, synaptic_current, membrane):
         synaptic_current = (
             self.alpha * synaptic_current
@@ -54,17 +88,23 @@ class Net(nn.Module):
         n_out=4,
         alpha=0.9,
         beta=0.85,
+        recurrent_strength=0.01,
     ):
         super().__init__()
         self.n_hidden = n_hidden
 
         self.fc1 = nn.Linear(n_in, n_hidden)
-        self.hidden = RSynaptic(n_hidden, alpha=alpha, beta=beta)
+        self.hidden = RSynaptic(
+            n_hidden,
+            alpha=alpha,
+            beta=beta,
+            recurrent_strength=recurrent_strength,
+        )
         self.fc_out = nn.Linear(n_hidden, n_out)
 
         # Membrane-only output state for stable, continuous 4-class logits.
         self.output_decay = beta
-
+    # Handles the entire input sequence 
     def forward(self, x):
         """Classify spike trains shaped [batch, time, 256]."""
         if x.ndim != 3:
@@ -99,3 +139,157 @@ class Net(nn.Module):
             raise ValueError("the input time dimension must contain at least one timestep")
 
         return torch.stack(output_membranes, dim=0).mean(dim=0)
+
+def evaluate(model, loader, loss_fn, device):
+    model.eval()
+    total_loss = 0.0
+    total_samples = 0
+    num_classes = model.fc_out.out_features
+    confusion = torch.zeros(
+        (num_classes, num_classes), dtype=torch.int64, device=device
+    )
+
+    with torch.no_grad():
+        for x, y in loader:
+            x = x.to(device)
+            y = y.to(device).long()
+            logits = model(x)
+            loss = loss_fn(logits, y)
+
+            total_loss += loss.item() * y.numel()
+            total_samples += y.numel()
+            predictions = logits.argmax(dim=1)
+            confusion += torch.bincount(
+                y * num_classes + predictions,
+                minlength=num_classes**2,
+            ).reshape(num_classes, num_classes)
+
+    if total_samples == 0:
+        raise ValueError("Cannot evaluate an empty data loader")
+
+    true_positives = confusion.diag().float()
+    false_positives = confusion.sum(dim=0).float() - true_positives
+    false_negatives = confusion.sum(dim=1).float() - true_positives
+    f1_denominator = 2 * true_positives + false_positives + false_negatives
+    class_f1 = torch.where(
+        f1_denominator > 0,
+        2 * true_positives / f1_denominator.clamp_min(1),
+        0.0,
+    )
+
+    accuracy = true_positives.sum().item() / total_samples
+    macro_f1 = class_f1.mean().item()
+    return total_loss / total_samples, accuracy, macro_f1
+
+
+def train():
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    epochs = 10
+    model = Net().to(device)
+    loss_fn = nn.CrossEntropyLoss()
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+    history = {
+        "train_loss": [],
+        "val_loss": [],
+        "train_accuracy": [],
+        "val_accuracy": [],
+        "train_f1": [],
+        "val_f1": [],
+    }
+
+    for epoch in range(epochs):
+        model.train()
+        total_loss = 0.0
+        total_samples = 0
+
+        for x, y in train_loader:
+            x = x.to(device)
+            y = y.to(device).long()
+
+            optimizer.zero_grad()
+            logits = model(x)
+            loss = loss_fn(logits, y)
+            if not torch.isfinite(loss):
+                raise FloatingPointError("Non-finite training loss")
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(
+                model.parameters(), max_norm=1.0, error_if_nonfinite=True
+            )
+            optimizer.step()
+
+            total_loss += loss.item() * y.numel()
+            total_samples += y.numel()
+
+        if total_samples == 0:
+            raise ValueError("Cannot train on an empty data loader")
+
+        train_loss = total_loss / total_samples
+        _, train_accuracy, train_f1 = evaluate(
+            model, train_loader, loss_fn, device
+        )
+        val_loss, val_accuracy, val_f1 = evaluate(
+            model, val_loader, loss_fn, device
+        )
+
+        history["train_loss"].append(train_loss)
+        history["val_loss"].append(val_loss)
+        history["train_accuracy"].append(train_accuracy)
+        history["val_accuracy"].append(val_accuracy)
+        history["train_f1"].append(train_f1)
+        history["val_f1"].append(val_f1)
+
+        print(
+            f"Epoch {epoch + 1}: "
+            f"loss = {train_loss:.4f}, "
+            f"train accuracy = {train_accuracy:.1%}, "
+            f"train macro-F1 = {train_f1:.4f}, "
+            f"val accuracy = {val_accuracy:.1%}, "
+            f"val macro-F1 = {val_f1:.4f}"
+        )
+
+    test_loss, test_accuracy, test_f1 = evaluate(
+        model, test_loader, loss_fn, device
+    )
+    print(
+        f"Test: loss = {test_loss:.4f}, "
+        f"accuracy = {test_accuracy:.1%}, macro-F1 = {test_f1:.4f}"
+    )
+    Plot(history)
+
+
+def Plot(history):
+    epochs = range(1, len(history["train_loss"]) + 1)
+    fig, axes = plt.subplots(3, 1, figsize=(8, 12), sharex=True)
+
+    for key, label in (("train_loss", "Train"), ("val_loss", "Validation")):
+        axes[0].plot(epochs, history[key], marker="o", label=label)
+    axes[0].set_title("Loss")
+    axes[0].set_ylabel("Loss")
+
+    for key, label in (
+        ("train_accuracy", "Train"),
+        ("val_accuracy", "Validation"),
+    ):
+        axes[1].plot(epochs, history[key], marker="o", label=label)
+    axes[1].set_title("Accuracy")
+    axes[1].set_ylabel("Accuracy")
+
+    for key, label in (("train_f1", "Train"), ("val_f1", "Validation")):
+        axes[2].plot(epochs, history[key], marker="o", label=label)
+    axes[2].set_title("Macro-F1")
+    axes[2].set_ylabel("F1 score")
+    axes[2].set_xlabel("Epoch")
+
+    for axis in axes:
+        axis.grid()
+        axis.legend()
+
+    fig.tight_layout()
+    plt.show()
+    
+
+
+
+# python -m models.rSynaptic
+if __name__ == "__main__":
+    train()

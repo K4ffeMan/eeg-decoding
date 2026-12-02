@@ -2,6 +2,7 @@ import torch
 import torch.nn as nn
 from functions import load
 from torch.utils.data import DataLoader
+import matplotlib.pyplot as plt
 
 
 filepath = "data/All_spikes.pt"
@@ -32,7 +33,7 @@ def test_dataloader():
             f"Expected {name} labels shaped [batch], got {tuple(y.shape)}"
         )
 
-test_dataloader()
+#test_dataloader()
 
 
 class RSynaptic(nn.Module):
@@ -87,12 +88,18 @@ class Net(nn.Module):
         n_out=4,
         alpha=0.9,
         beta=0.85,
+        recurrent_strength=0.01,
     ):
         super().__init__()
         self.n_hidden = n_hidden
 
         self.fc1 = nn.Linear(n_in, n_hidden)
-        self.hidden = RSynaptic(n_hidden, alpha=alpha, beta=beta)
+        self.hidden = RSynaptic(
+            n_hidden,
+            alpha=alpha,
+            beta=beta,
+            recurrent_strength=recurrent_strength,
+        )
         self.fc_out = nn.Linear(n_hidden, n_out)
 
         # Membrane-only output state for stable, continuous 4-class logits.
@@ -139,6 +146,7 @@ def train():
     model = Net().to(device)
     loss_fn = nn.CrossEntropyLoss()
     optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+    losses = []
 
     for epoch in range(epochs):
         model.train()
@@ -151,9 +159,35 @@ def train():
             optimizer.zero_grad()
             logits = model(x)
             loss = loss_fn(logits, y)
+            if not torch.isfinite(loss):
+                raise FloatingPointError("Non-finite training loss")
             loss.backward()
+            torch.nn.utils.clip_grad_norm_(
+                model.parameters(), max_norm=1.0, error_if_nonfinite=True
+            )
             optimizer.step()
 
             total_loss += loss.item()
 
-        print(f"Epoch {epoch + 1}: loss = {total_loss / len(train_loader):.4f}")
+        epoch_loss = total_loss / len(train_loader)
+        losses.append(epoch_loss)
+        print(f"Epoch {epoch + 1}: loss = {epoch_loss:.4f}")
+
+    Plot(losses)
+
+
+def Plot(losses):
+    plt.figure(figsize=(8, 5))
+    plt.plot(range(1, len(losses) + 1), losses, marker="o")
+    plt.title('Training Loss Over Epochs')
+    plt.xlabel('Epoch')
+    plt.ylabel('Loss')
+    plt.grid()
+    plt.show()
+
+
+
+
+# python -m models.rSynaptic
+if __name__ == "__main__":
+    train()

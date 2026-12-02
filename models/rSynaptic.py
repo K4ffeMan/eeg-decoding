@@ -140,17 +140,67 @@ class Net(nn.Module):
 
         return torch.stack(output_membranes, dim=0).mean(dim=0)
 
+def evaluate(model, loader, loss_fn, device):
+    model.eval()
+    total_loss = 0.0
+    total_samples = 0
+    num_classes = model.fc_out.out_features
+    confusion = torch.zeros(
+        (num_classes, num_classes), dtype=torch.int64, device=device
+    )
+
+    with torch.no_grad():
+        for x, y in loader:
+            x = x.to(device)
+            y = y.to(device).long()
+            logits = model(x)
+            loss = loss_fn(logits, y)
+
+            total_loss += loss.item() * y.numel()
+            total_samples += y.numel()
+            predictions = logits.argmax(dim=1)
+            confusion += torch.bincount(
+                y * num_classes + predictions,
+                minlength=num_classes**2,
+            ).reshape(num_classes, num_classes)
+
+    if total_samples == 0:
+        raise ValueError("Cannot evaluate an empty data loader")
+
+    true_positives = confusion.diag().float()
+    false_positives = confusion.sum(dim=0).float() - true_positives
+    false_negatives = confusion.sum(dim=1).float() - true_positives
+    f1_denominator = 2 * true_positives + false_positives + false_negatives
+    class_f1 = torch.where(
+        f1_denominator > 0,
+        2 * true_positives / f1_denominator.clamp_min(1),
+        0.0,
+    )
+
+    accuracy = true_positives.sum().item() / total_samples
+    macro_f1 = class_f1.mean().item()
+    return total_loss / total_samples, accuracy, macro_f1
+
+
 def train():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     epochs = 10
     model = Net().to(device)
     loss_fn = nn.CrossEntropyLoss()
     optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
-    losses = []
+    history = {
+        "train_loss": [],
+        "val_loss": [],
+        "train_accuracy": [],
+        "val_accuracy": [],
+        "train_f1": [],
+        "val_f1": [],
+    }
 
     for epoch in range(epochs):
         model.train()
         total_loss = 0.0
+        total_samples = 0
 
         for x, y in train_loader:
             x = x.to(device)
@@ -167,24 +217,76 @@ def train():
             )
             optimizer.step()
 
-            total_loss += loss.item()
+            total_loss += loss.item() * y.numel()
+            total_samples += y.numel()
 
-        epoch_loss = total_loss / len(train_loader)
-        losses.append(epoch_loss)
-        print(f"Epoch {epoch + 1}: loss = {epoch_loss:.4f}")
+        if total_samples == 0:
+            raise ValueError("Cannot train on an empty data loader")
 
-    Plot(losses)
+        train_loss = total_loss / total_samples
+        _, train_accuracy, train_f1 = evaluate(
+            model, train_loader, loss_fn, device
+        )
+        val_loss, val_accuracy, val_f1 = evaluate(
+            model, val_loader, loss_fn, device
+        )
+
+        history["train_loss"].append(train_loss)
+        history["val_loss"].append(val_loss)
+        history["train_accuracy"].append(train_accuracy)
+        history["val_accuracy"].append(val_accuracy)
+        history["train_f1"].append(train_f1)
+        history["val_f1"].append(val_f1)
+
+        print(
+            f"Epoch {epoch + 1}: "
+            f"loss = {train_loss:.4f}, "
+            f"train accuracy = {train_accuracy:.1%}, "
+            f"train macro-F1 = {train_f1:.4f}, "
+            f"val accuracy = {val_accuracy:.1%}, "
+            f"val macro-F1 = {val_f1:.4f}"
+        )
+
+    test_loss, test_accuracy, test_f1 = evaluate(
+        model, test_loader, loss_fn, device
+    )
+    print(
+        f"Test: loss = {test_loss:.4f}, "
+        f"accuracy = {test_accuracy:.1%}, macro-F1 = {test_f1:.4f}"
+    )
+    Plot(history)
 
 
-def Plot(losses):
-    plt.figure(figsize=(8, 5))
-    plt.plot(range(1, len(losses) + 1), losses, marker="o")
-    plt.title('Training Loss Over Epochs')
-    plt.xlabel('Epoch')
-    plt.ylabel('Loss')
-    plt.grid()
+def Plot(history):
+    epochs = range(1, len(history["train_loss"]) + 1)
+    fig, axes = plt.subplots(3, 1, figsize=(8, 12), sharex=True)
+
+    for key, label in (("train_loss", "Train"), ("val_loss", "Validation")):
+        axes[0].plot(epochs, history[key], marker="o", label=label)
+    axes[0].set_title("Loss")
+    axes[0].set_ylabel("Loss")
+
+    for key, label in (
+        ("train_accuracy", "Train"),
+        ("val_accuracy", "Validation"),
+    ):
+        axes[1].plot(epochs, history[key], marker="o", label=label)
+    axes[1].set_title("Accuracy")
+    axes[1].set_ylabel("Accuracy")
+
+    for key, label in (("train_f1", "Train"), ("val_f1", "Validation")):
+        axes[2].plot(epochs, history[key], marker="o", label=label)
+    axes[2].set_title("Macro-F1")
+    axes[2].set_ylabel("F1 score")
+    axes[2].set_xlabel("Epoch")
+
+    for axis in axes:
+        axis.grid()
+        axis.legend()
+
+    fig.tight_layout()
     plt.show()
-
+    
 
 
 

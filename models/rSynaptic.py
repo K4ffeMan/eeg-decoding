@@ -133,3 +133,27 @@ class Net(nn.Module):
 
         return torch.stack(output_membranes, dim=0).mean(dim=0)
 
+def train():
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    epochs = 10
+    model = Net().to(device)
+    loss_fn = nn.CrossEntropyLoss()
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+
+    for epoch in range(epochs):
+        model.train()
+        total_loss = 0.0
+
+        for x, y in train_loader:
+            x = x.to(device)
+            y = y.to(device).long()
+
+            optimizer.zero_grad()
+            logits = model(x)
+            loss = loss_fn(logits, y)
+            loss.backward()
+            optimizer.step()
+
+            total_loss += loss.item()
+
+        print(f"Epoch {epoch + 1}: loss = {total_loss / len(train_loader):.4f}")

@@ -46,10 +46,10 @@ class RSynaptic(nn.Module):
         in_features,
         alpha=0.9,
         beta=0.85,
-        threshold=1.0,
+        threshold=0.2,
         recurrent_strength=1.0,
         reset_strength=1.0,
-        surrogate_slope=25.0,
+        surrogate_slope=5.0,
     ):
         super().__init__()
         # Change alpha/beta to not be fixed scalar but trainable params
@@ -70,23 +70,26 @@ class RSynaptic(nn.Module):
         if beta is None:
             beta = torch.sigmoid(self.raw_beta)
 
-        synaptic_current = (
-            alpha * synaptic_current
-            + self.recurrent_strength * self.recurrent(prev_spike)
+        synaptic_current = alpha * synaptic_current + (1.0 - alpha) * (
+            self.recurrent_strength * self.recurrent(prev_spike)
             + input_current
         )
 
-        membrane = beta * membrane + synaptic_current
+        membrane = beta * membrane + (1.0 - beta) * synaptic_current
 
         membrane_for_spike = membrane
         hard_spike = (membrane_for_spike >= self.threshold).to(membrane.dtype)
 
         # Fast sigmoid surrogate: exact hard spikes in the forward pass, smooth gradient in backprop.
         x_shifted = membrane_for_spike - self.threshold
-        fast_sigmoid = x_shifted / (1.0 + self.surrogate_slope * x_shifted.abs())
+        fast_sigmoid = 0.5 * (
+            self.surrogate_slope * x_shifted
+            / (1.0 + self.surrogate_slope * x_shifted.abs())
+            + 1.0
+        )
         spike = (hard_spike - fast_sigmoid).detach() + fast_sigmoid
 
-        membrane = membrane - self.reset_strength * self.threshold * spike
+        membrane = membrane - self.reset_strength * self.threshold * hard_spike
         return spike, synaptic_current, membrane
 
 
@@ -98,22 +101,28 @@ class Net(nn.Module):
         n_out=4,
         alpha=0.9,
         beta=0.85,
-        recurrent_strength=0.1,
+        threshold=0.2,
+        recurrent_strength=0.05,
+        surrogate_slope=5.0,
     ):
         super().__init__()
         self.n_hidden = n_hidden
 
         self.fc1 = nn.Linear(n_in, n_hidden)
+        nn.init.zeros_(self.fc1.bias)
         self.hidden = RSynaptic(
             n_hidden,
             alpha=alpha,
             beta=beta,
+            threshold=threshold,
             recurrent_strength=recurrent_strength,
+            surrogate_slope=surrogate_slope,
         )
         self.fc_out = nn.Linear(n_hidden, n_out)
 
         # Membrane-only output state for stable, continuous 4-class logits.
         self.raw_output_decay = nn.Parameter(torch.logit(torch.full((n_out,), float(beta))))
+        self.last_spike_rate = 0.0
     # Handles the entire input sequence 
     def forward(self, x):
         """Classify spike trains shaped [batch, time, 256]."""
@@ -134,7 +143,14 @@ class Net(nn.Module):
         alpha = torch.sigmoid(self.hidden.raw_alpha)
         beta = torch.sigmoid(self.hidden.raw_beta)
         output_decay = torch.sigmoid(self.raw_output_decay)
+        spike_sum = 0.0
+        tbptt_steps = 64
         for t in range(num_steps):
+            if t > 0 and t % tbptt_steps == 0:
+                spike = spike.detach()
+                synaptic = synaptic.detach()
+                membrane = membrane.detach()
+
             synaptic_input = self.fc1(x[:, t])
             spike, synaptic, membrane = self.hidden(
                 synaptic_input,
@@ -144,14 +160,18 @@ class Net(nn.Module):
                 alpha=alpha,
                 beta=beta,
             )
+            spike_sum += spike.detach().mean().item()
 
             output_current = self.fc_out(spike)
-            output_membrane = output_decay * output_membrane + output_current
+            output_membrane = (
+                output_decay * output_membrane + (1.0 - output_decay) * output_current
+            )
             output_membranes.append(output_membrane)
 
         if not output_membranes:
             raise ValueError("the input time dimension must contain at least one timestep")
 
+        self.last_spike_rate = spike_sum / num_steps
         return torch.stack(output_membranes, dim=0).mean(dim=0)
 
 def evaluate(model, loader, loss_fn, device):
@@ -271,6 +291,7 @@ def train():
         print(
             f"Epoch {epoch + 1}: "
             f"loss = {train_loss:.4f}, "
+            f"spike rate = {model.last_spike_rate:.3f}, "
             f"train accuracy = {train_accuracy:.1%}, "
             f"train macro-F1 = {train_f1:.4f}, "
             f"val accuracy = {val_accuracy:.1%}, "

@@ -50,8 +50,9 @@ class RSynaptic(nn.Module):
         surrogate_slope=25.0,
     ):
         super().__init__()
-        self.alpha = alpha
-        self.beta = beta
+        # Change alpha/beta to not be fixed scalar but trainable params
+        self.raw_alpha = nn.Parameter(torch.logit(torch.full((in_features,), float(alpha))))
+        self.raw_beta = nn.Parameter(torch.logit(torch.full((in_features,), float(beta))))
         self.threshold = threshold
         self.recurrent_strength = recurrent_strength
         self.reset_strength = reset_strength
@@ -60,12 +61,16 @@ class RSynaptic(nn.Module):
         self.recurrent = nn.Linear(in_features, in_features, bias=False)
     # Upadtes the neurons state for one timestep
     def forward(self, input_current, prev_spike, synaptic_current, membrane):
+        alpha = torch.sigmoid(self.raw_alpha)
+        beta = torch.sigmoid(self.raw_beta)
+
         synaptic_current = (
-            self.alpha * synaptic_current
+            alpha * synaptic_current
             + self.recurrent_strength * self.recurrent(prev_spike)
             + input_current
         )
-        membrane = self.beta * membrane + synaptic_current
+
+        membrane = beta * membrane + synaptic_current
 
         membrane_for_spike = membrane
         hard_spike = (membrane_for_spike >= self.threshold).to(membrane.dtype)
@@ -103,7 +108,7 @@ class Net(nn.Module):
         self.fc_out = nn.Linear(n_hidden, n_out)
 
         # Membrane-only output state for stable, continuous 4-class logits.
-        self.output_decay = beta
+        self.raw_output_decay = nn.Parameter(torch.logit(torch.full((n_out,), float(beta))))
     # Handles the entire input sequence 
     def forward(self, x):
         """Classify spike trains shaped [batch, time, 256]."""
@@ -121,7 +126,7 @@ class Net(nn.Module):
         spike = x.new_zeros(batch_size, self.n_hidden)
         output_membrane = x.new_zeros(batch_size, self.fc_out.out_features, device=device, dtype=dtype)
         output_membranes = []
-
+        output_decay = torch.sigmoid(self.raw_output_decay)
         for t in range(num_steps):
             synaptic_input = self.fc1(x[:, t])
             spike, synaptic, membrane = self.hidden(
@@ -132,7 +137,7 @@ class Net(nn.Module):
             )
 
             output_current = self.fc_out(spike)
-            output_membrane = self.output_decay * output_membrane + output_current
+            output_membrane = output_decay * output_membrane + output_current
             output_membranes.append(output_membrane)
 
         if not output_membranes:

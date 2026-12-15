@@ -21,6 +21,10 @@ data/derivatives/
 
 # Large data files
 data/*.pt
-
+data/*
 # Dataset
 data/ds003626-2.1.0
+
+# __pycache__/ 
+functions/__pycache__/*
+models/__pycache__/*

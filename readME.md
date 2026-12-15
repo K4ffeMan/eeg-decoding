@@ -8,6 +8,20 @@ The project compares membrane-only LIF neurons, synaptic-current neurons, and re
 
 For details about the RSynaptic implementation, see [RSynaptic for EEG](./docs/RSynaptic.md).
 
+## Run RSynaptic training
+
+From the project root, install the project dependencies into the Python environment
+you intend to use for training, then start the model:
+
+```bash
+python -m pip install -r requirements.txt
+python -m models.rSynaptic
+```
+
+The training module expects `data/All_spikes.pt` to be present. It trains for
+10 epochs and plots the training loss when finished. If you use a virtual
+environment, activate it before running these commands.
+
 
 Current structure of the project
 

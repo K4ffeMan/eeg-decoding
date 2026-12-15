@@ -1,4 +1,6 @@
+import copy
 import torch
+import copy
 import torch.nn as nn
 from functions import load
 from torch.utils.data import DataLoader
@@ -59,10 +61,14 @@ class RSynaptic(nn.Module):
         self.surrogate_slope = surrogate_slope
 
         self.recurrent = nn.Linear(in_features, in_features, bias=False)
-    # Upadtes the neurons state for one timestep
-    def forward(self, input_current, prev_spike, synaptic_current, membrane):
-        alpha = torch.sigmoid(self.raw_alpha)
-        beta = torch.sigmoid(self.raw_beta)
+        nn.init.orthogonal_(self.recurrent.weight)
+
+    # Updates the neuron's state for one timestep
+    def forward(self, input_current, prev_spike, synaptic_current, membrane, alpha=None, beta=None):
+        if alpha is None:
+            alpha = torch.sigmoid(self.raw_alpha)
+        if beta is None:
+            beta = torch.sigmoid(self.raw_beta)
 
         synaptic_current = (
             alpha * synaptic_current
@@ -76,12 +82,11 @@ class RSynaptic(nn.Module):
         hard_spike = (membrane_for_spike >= self.threshold).to(membrane.dtype)
 
         # Fast sigmoid surrogate: exact hard spikes in the forward pass, smooth gradient in backprop.
-        sigmoid = torch.sigmoid(
-            self.surrogate_slope * (membrane_for_spike - self.threshold)
-        )
-        spike = (hard_spike - sigmoid).detach() + sigmoid
+        x_shifted = membrane_for_spike - self.threshold
+        fast_sigmoid = x_shifted / (1.0 + self.surrogate_slope * x_shifted.abs())
+        spike = (hard_spike - fast_sigmoid).detach() + fast_sigmoid
 
-        membrane = membrane - self.reset_strength * self.threshold * hard_spike
+        membrane = membrane - self.reset_strength * self.threshold * spike
         return spike, synaptic_current, membrane
 
 
@@ -93,7 +98,7 @@ class Net(nn.Module):
         n_out=4,
         alpha=0.9,
         beta=0.85,
-        recurrent_strength=0.01,
+        recurrent_strength=0.1,
     ):
         super().__init__()
         self.n_hidden = n_hidden
@@ -126,6 +131,8 @@ class Net(nn.Module):
         spike = x.new_zeros(batch_size, self.n_hidden)
         output_membrane = x.new_zeros(batch_size, self.fc_out.out_features, device=device, dtype=dtype)
         output_membranes = []
+        alpha = torch.sigmoid(self.hidden.raw_alpha)
+        beta = torch.sigmoid(self.hidden.raw_beta)
         output_decay = torch.sigmoid(self.raw_output_decay)
         for t in range(num_steps):
             synaptic_input = self.fc1(x[:, t])
@@ -134,6 +141,8 @@ class Net(nn.Module):
                 spike,
                 synaptic,
                 membrane,
+                alpha=alpha,
+                beta=beta,
             )
 
             output_current = self.fc_out(spike)
@@ -189,10 +198,13 @@ def evaluate(model, loader, loss_fn, device):
 
 def train():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    epochs = 10
+    epochs = 100
     model = Net().to(device)
     loss_fn = nn.CrossEntropyLoss()
     optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=epochs, eta_min=1e-5
+    )
     history = {
         "train_loss": [],
         "val_loss": [],
@@ -201,6 +213,10 @@ def train():
         "train_f1": [],
         "val_f1": [],
     }
+    best_val_f1 = -1.0
+    best_state = None
+    patience = 15
+    epochs_without_improvement = 0
 
     for epoch in range(epochs):
         model.train()
@@ -228,6 +244,8 @@ def train():
         if total_samples == 0:
             raise ValueError("Cannot train on an empty data loader")
 
+        scheduler.step()
+
         train_loss = total_loss / total_samples
         _, train_accuracy, train_f1 = evaluate(
             model, train_loader, loss_fn, device
@@ -243,6 +261,13 @@ def train():
         history["train_f1"].append(train_f1)
         history["val_f1"].append(val_f1)
 
+        if val_f1 > best_val_f1:
+            best_val_f1 = val_f1
+            best_state = copy.deepcopy(model.state_dict())
+            epochs_without_improvement = 0
+        else:
+            epochs_without_improvement += 1
+
         print(
             f"Epoch {epoch + 1}: "
             f"loss = {train_loss:.4f}, "
@@ -251,6 +276,16 @@ def train():
             f"val accuracy = {val_accuracy:.1%}, "
             f"val macro-F1 = {val_f1:.4f}"
         )
+
+        if epochs_without_improvement >= patience:
+            print(
+                f"Early stopping at epoch {epoch + 1} "
+                f"(best val macro-F1 = {best_val_f1:.4f})"
+            )
+            break
+
+    if best_state is not None:
+        model.load_state_dict(best_state)
 
     test_loss, test_accuracy, test_f1 = evaluate(
         model, test_loader, loss_fn, device
